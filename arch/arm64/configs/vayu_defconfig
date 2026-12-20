@@ -6200,3 +6200,8 @@ CONFIG_MSM_CSPL=y
 #
 CONFIG_RMNET_PERF=m
 CONFIG_RMNET_SHS=m
+
+#
+# NoMount Implementation
+#
+CONFIG_NOMOUNT=y
