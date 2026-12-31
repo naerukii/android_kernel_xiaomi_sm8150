@@ -764,16 +764,8 @@ static ssize_t double_tap_store(struct kobject *kobj,
 		return -EINVAL;
 
 	goodix_core_data->double_wakeup = !!val;
-	if (goodix_core_data->fod_status == -1 ||
-	    goodix_core_data->fod_status == 100)
-		goodix_core_data->gesture_enabled =
-			goodix_core_data->double_wakeup |
-			goodix_core_data->aod_status;
-	else
-		goodix_core_data->gesture_enabled =
-			goodix_core_data->double_wakeup |
-			goodix_core_data->fod_status |
-			goodix_core_data->aod_status;
+	goodix_core_data->gesture_enabled = goodix_core_data->double_wakeup ||
+					    goodix_core_data->aod_status;
 
 	return count;
 }
@@ -781,6 +773,18 @@ static ssize_t double_tap_store(struct kobject *kobj,
 static struct tp_common_ops double_tap_ops = {
 	.show = double_tap_show,
 	.store = double_tap_store,
+};
+
+static ssize_t fp_state_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	return sprintf(buf, "%d,%d,%d\n", goodix_core_data->fod_x,
+		       goodix_core_data->fod_y,
+		       goodix_core_data->fod_x || goodix_core_data->fod_y);
+}
+
+static struct tp_common_ops fp_state_ops = {
+	.show = fp_state_show,
 };
 #endif
 
@@ -926,6 +930,12 @@ static int goodix_ts_input_report(struct input_dev *dev,
 			input_report_abs(dev, ABS_MT_PRESSURE, coords->p);
 			input_report_abs(dev, ABS_MT_TOUCH_MINOR, coords->area);
 			*/
+#ifdef CONFIG_TOUCHSCREEN_COMMON
+			if (goodix_ts_finger_in_fod(coords->x, coords->y)) {
+				core_data->fod_x = coords->x;
+				core_data->fod_y = coords->y;
+			}
+#endif
 
 			if ((core_data->event_status & 0x88) != 0x88 ||
 			    !core_data->fod_status)
@@ -969,6 +979,9 @@ static int goodix_ts_input_report(struct input_dev *dev,
 		input_report_key(core_data->input_dev, BTN_INFO, 1);
 		/*input_report_key(core_data->input_dev, KEY_INFO, 1);*/
 		core_data->fod_pressed = true;
+#ifdef CONFIG_TOUCHSCREEN_COMMON
+		tp_common_notify_fp_state();
+#endif
 		ts_info("BTN_INFO press");
 	} else if (core_data->fod_pressed &&
 		   (core_data->event_status & 0x88) != 0x88) {
@@ -977,6 +990,11 @@ static int goodix_ts_input_report(struct input_dev *dev,
 			/*input_report_key(core_data->input_dev, KEY_INFO, 0);*/
 			ts_info("BTN_INFO release");
 			core_data->fod_pressed = false;
+#ifdef CONFIG_TOUCHSCREEN_COMMON
+			core_data->fod_x = 0;
+			core_data->fod_y = 0;
+			tp_common_notify_fp_state();
+#endif
 		}
 	}
 	mutex_unlock(&ts_dev->report_mutex);
@@ -1345,10 +1363,6 @@ static ssize_t gtp_fod_status_store(struct kobject *kobj,
 {
 	sscanf(buf, "%u", &goodix_core_data->fod_status);
 
-	goodix_core_data->gesture_enabled = goodix_core_data->double_wakeup |
-					    goodix_core_data->fod_status;
-	goodix_check_gesture_stat(!!goodix_core_data->fod_status);
-
 	return count;
 }
 
@@ -1380,7 +1394,7 @@ static void goodix_switch_mode_work(struct work_struct *work)
 	if (value >= INPUT_EVENT_WAKUP_MODE_OFF &&
 	    value <= INPUT_EVENT_WAKUP_MODE_ON) {
 		info->double_wakeup = value - INPUT_EVENT_WAKUP_MODE_OFF;
-		info->gesture_enabled = info->double_wakeup | info->fod_status;
+		info->gesture_enabled = info->double_wakeup || info->aod_status;
 		/*goodix_gesture_enable(!!info->gesture_enabled);*/
 #ifdef CONFIG_GOODIX_HWINFO
 		snprintf(ch, sizeof(ch), "%s",
@@ -1745,13 +1759,13 @@ int goodix_ts_suspend(struct goodix_ts_core *core_data)
 							      ext_module);
 			if (r == EVT_CANCEL_SUSPEND) {
 				if (core_data->double_wakeup &&
-				    core_data->fod_status) {
+				    core_data->aod_status) {
 					atomic_set(&core_data->suspend_stat,
 						   TP_GESTURE_DBCLK_FOD);
 				} else if (core_data->double_wakeup) {
 					atomic_set(&core_data->suspend_stat,
 						   TP_GESTURE_DBCLK);
-				} else if (core_data->fod_status) {
+				} else if (core_data->aod_status) {
 					atomic_set(&core_data->suspend_stat,
 						   TP_GESTURE_FOD);
 				}
@@ -1928,7 +1942,7 @@ static int goodix_bl_state_chg_callback(struct notifier_block *nb,
 		ts_info("%s val:%lu, blank:%u\n", __func__, val, blank);
 		if (blank == BACKLIGHT_OFF &&
 		    (atomic_read(&core_data->suspend_stat) &&
-		     core_data->fod_status)) {
+		     core_data->aod_status)) {
 			ts_info("%s BACKLIGHT OFF, disable irq\n", __func__);
 			goodix_ts_irq_enable(core_data, false);
 		} else
@@ -1965,6 +1979,10 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 			ts_info("touchpanel suspend by %s",
 				blank == MSM_DRM_BLANK_POWERDOWN ? "blank" :
 								   "doze");
+			core_data->aod_status = 1;
+			core_data->gesture_enabled = core_data->double_wakeup ||
+						     core_data->aod_status;
+			goodix_check_gesture_stat(!!core_data->aod_status);
 			queue_work(core_data->event_wq,
 				   &core_data->suspend_work);
 		} else if (event == MSM_DRM_EVENT_BLANK &&
@@ -1973,6 +1991,10 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 			ts_info("core_data->suspend_stat = %d\n",
 				atomic_read(&core_data->suspend_stat));
 			ts_info("touchpanel resume");
+			core_data->aod_status = 0;
+			core_data->gesture_enabled = core_data->double_wakeup ||
+						     core_data->aod_status;
+			goodix_check_gesture_stat(!!core_data->aod_status);
 			queue_work(core_data->event_wq,
 				   &core_data->resume_work);
 		}
@@ -2768,6 +2790,11 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	r = tp_common_set_fod_status_ops(&fod_status_ops);
 	if (r < 0) {
 		ts_err("Failed to create fod_status node err=%d\n", r);
+	}
+
+	r = tp_common_set_fp_state_ops(&fp_state_ops);
+	if (r < 0) {
+		ts_err("Failed to create fp_state node err=%d\n", r);
 	}
 #endif
 
