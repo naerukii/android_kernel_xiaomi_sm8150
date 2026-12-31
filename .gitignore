@@ -132,3 +132,8 @@ kernel/configs/android-*.cfg
 #
 Android.bp
 out/
+
+#
+#Ignoring .clangd
+#
+.clangd
